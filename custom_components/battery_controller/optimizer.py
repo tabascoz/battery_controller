@@ -6,6 +6,7 @@ import logging
 import math
 from dataclasses import dataclass
 
+from array import array
 from .battery_model import BatteryConfig
 from .const import (
     ACTION_CHARGING,
@@ -224,6 +225,88 @@ def _calculate_schedule_total_cost(
     final_stored_kwh = max(0.0, final_soc_kwh - battery_config.min_soc_kwh)
     total_cost -= final_stored_kwh * terminal_price
     return total_cost
+
+
+def _step_cost_fast(
+    *,
+    time_step_hours: float,
+    soc_wh: float,
+    action_w: float,
+    grid_price: float,
+    feed_in_price: float,
+    pv_production_w: float,
+    consumption_w: float,
+    degradation_cost_per_kwh: float,
+    pv_dc_production_w: float,
+    # Pre-computed constants (hoisted from battery_config):
+    sqrt_rte: float,
+    pv_dc_coupled: bool,
+    pv_dc_efficiency: float,
+    max_grid_power_cap_w: float,
+    max_soc_wh: float,
+    dc_to_ac_inverter_eff: float,
+) -> float:
+    """Fast-path step cost with all constants pre-computed by caller."""
+    charge_eff = sqrt_rte
+    discharge_eff = sqrt_rte
+    dc_eff = pv_dc_efficiency if pv_dc_coupled else sqrt_rte
+
+    pv_production_w = pv_production_w if pv_production_w > 0.0 else 0.0
+    pv_dc_production_w = pv_dc_production_w if pv_dc_production_w > 0.0 else 0.0
+
+    dc_pv_excess_w = pv_dc_production_w
+    throughput_kwh = 0.0
+
+    if action_w > 0.0:  # CHARGING
+        grid_to_battery_w = action_w
+        ac_stored_wh = action_w * time_step_hours * charge_eff
+        throughput_kwh = ac_stored_wh / 1000.0
+
+        if pv_dc_coupled and pv_dc_production_w > 0.0:
+            headroom_wh = max(0.0, max_soc_wh - soc_wh - ac_stored_wh)
+            passive_charge_wh = min(pv_dc_production_w * dc_eff * time_step_hours, headroom_wh)
+            passive_charge_w = passive_charge_wh / time_step_hours if time_step_hours > 0.0 else 0.0
+            dc_pv_consumed_w = passive_charge_w / dc_eff if dc_eff > 0.0 else 0.0
+            dc_pv_excess_w = max(0.0, pv_dc_production_w - dc_pv_consumed_w)
+            throughput_kwh += passive_charge_wh / 1000.0
+
+    elif action_w < 0.0:  # DISCHARGING
+        dc_pv_excess_w = pv_dc_production_w
+        usable_power_w = abs(action_w)
+        grid_to_battery_w = -usable_power_w
+        throughput_kwh = abs(action_w) * time_step_hours / discharge_eff / 1000.0
+
+    else:  # IDLE (action_w == 0)
+        grid_to_battery_w = 0.0
+        if pv_dc_coupled and pv_dc_production_w > 0.0:
+            headroom_wh = max(0.0, max_soc_wh - soc_wh)
+            passive_charge_wh = min(pv_dc_production_w * dc_eff * time_step_hours, headroom_wh)
+            passive_charge_w = passive_charge_wh / time_step_hours if time_step_hours > 0.0 else 0.0
+            dc_pv_consumed_w = passive_charge_w / dc_eff if dc_eff > 0.0 else 0.0
+            dc_pv_excess_w = max(0.0, pv_dc_production_w - dc_pv_consumed_w)
+            throughput_kwh = passive_charge_wh / 1000.0
+        else:
+            dc_pv_excess_w = pv_dc_production_w
+            throughput_kwh = 0.0
+
+    dc_pv_to_ac_w = dc_pv_excess_w * dc_to_ac_inverter_eff if dc_pv_excess_w > 0.0 else 0.0
+    total_ac_pv_w = pv_production_w + dc_pv_to_ac_w
+    net_grid_w = consumption_w - total_ac_pv_w + grid_to_battery_w
+
+    if max_grid_power_cap_w > 0.0:
+        if net_grid_w > max_grid_power_cap_w:
+            net_grid_w = max_grid_power_cap_w
+        elif net_grid_w < -max_grid_power_cap_w:
+            net_grid_w = -max_grid_power_cap_w
+
+    energy_kwh = abs(net_grid_w) * time_step_hours / 1000.0
+    if net_grid_w > 0.0:
+        grid_cost = energy_kwh * grid_price
+    else:
+        grid_cost = -energy_kwh * feed_in_price
+
+    degradation_cost = throughput_kwh * degradation_cost_per_kwh
+    return grid_cost + degradation_cost
 
 
 def calculate_step_cost(
@@ -513,8 +596,8 @@ def optimize_battery_schedule(
     # Initialize value function (cost-to-go)
     # V[t][s] = minimum cost from time t to end, starting at SoC state s
     INF = float("inf")
-    V = [[INF] * n_soc_states for _ in range(n_steps + 1)]
-    policy = [[0.0] * n_soc_states for _ in range(n_steps)]
+    V = [array('d', [INF]) * n_soc_states for _ in range(n_steps + 1)]
+    policy = [array('d', [0.0]) * n_soc_states for _ in range(n_steps)]
 
     # Terminal condition: value of stored energy at end of horizon.
     # Energy above min_soc can be sold at (approximately) the last known
@@ -587,16 +670,38 @@ def optimize_battery_schedule(
         battery_config.max_discharge_at_soc(s_wh / 1000) * 1000 for s_wh in soc_states
     ]
 
-    # Backward induction
+    # ── Hoist constant battery_config attributes to locals ──
+    _pv_dc_coupled = battery_config.pv_dc_coupled
+    _pv_dc_efficiency = battery_config.pv_dc_efficiency
+    _max_grid_power_kw = battery_config.max_grid_power_kw
+    _max_grid_cap_w = _max_grid_power_kw * 1000.0 if _max_grid_power_kw > 0 else 0.0
+    _dc_to_ac_eff = DC_TO_AC_INVERTER_EFFICIENCY
+
+    # ── Pre-compute valid charge / discharge actions per SoC state ──
+    _valid_charge: list[list[float]] = []
+    _valid_discharge: list[list[float]] = []
+    _has_idle = 0.0 in actions
+    for s_idx in range(n_soc_states):
+        max_chg = soc_max_charge_w[s_idx]
+        max_dis = soc_max_discharge_w[s_idx]
+        _valid_charge.append([a for a in charge_actions if a <= max_chg])
+        _valid_discharge.append([a for a in discharge_actions if -a <= max_dis])
+
+    # Backward induction — optimized: inlined SoC transitions, hoisted
+    # constants, pre-computed valid-actions lists, array('d') V-table.
     for t in range(n_steps - 1, -1, -1):
         time_step_hours = step_durations_hours[t]
         grid_price = price_forecast[t]
         feed_in_price = feed_in_forecast[t] if t < len(feed_in_forecast) else grid_price
-        pv_w = pv_forecast[t] * 1000 if t < len(pv_forecast) else 0
-        pv_dc_w = pv_dc_forecast[t] * 1000 if t < len(pv_dc_forecast) else 0
-        consumption_w = (
-            consumption_forecast[t] * 1000 if t < len(consumption_forecast) else 0
-        )
+        pv_w = pv_forecast[t] * 1000.0 if t < len(pv_forecast) else 0.0
+        pv_dc_w = pv_dc_forecast[t] * 1000.0 if t < len(pv_dc_forecast) else 0.0
+        consumption_w = consumption_forecast[t] * 1000.0 if t < len(consumption_forecast) else 0.0
+
+        _charge_energy_factor = charge_eff * time_step_hours
+        _discharge_energy_factor = time_step_hours / discharge_eff
+        _dc_pv_charge_max = pv_dc_w * _pv_dc_efficiency * time_step_hours if _pv_dc_coupled and pv_dc_w > 0.0 else 0.0
+
+        V_next = V[t + 1]  # local ref avoids double list lookup
 
         for s_idx, soc_wh in enumerate(soc_states):
             best_cost = INF
@@ -604,122 +709,115 @@ def optimize_battery_schedule(
             max_chg_w = soc_max_charge_w[s_idx]
             max_dis_w = soc_max_discharge_w[s_idx]
 
-            for action_w in actions:
-                # SoC transition: action_w is the explicit AC setpoint. For
-                # DC-coupled systems the MPPT charger passively charges the
-                # battery from DC PV up to available headroom regardless of the
-                # AC setpoint — both in idle and on top of an active charge.
-                # Efficiency losses are on the grid/AC side and handled in
-                # calculate_step_cost.
-                if action_w > 0:
-                    if action_w > max_chg_w:
-                        continue
-                    energy_change_wh = action_w * time_step_hours * charge_eff
-                    new_soc_wh = soc_wh + energy_change_wh
-                    if new_soc_wh > max_soc_wh:
-                        continue
-                    if battery_config.pv_dc_coupled and pv_dc_w > 0:
-                        dc_eff = battery_config.pv_dc_efficiency
-                        headroom_wh = max(0.0, max_soc_wh - new_soc_wh)
-                        new_soc_wh += min(
-                            pv_dc_w * dc_eff * time_step_hours, headroom_wh
-                        )
-                elif action_w < 0:
-                    if -action_w > max_dis_w:
-                        continue
-                    # Discharge: action_w is AC setpoint → battery must supply
-                    # abs(action_w) / discharge_eff from its DC side.
-                    energy_change_wh = abs(action_w) * time_step_hours / discharge_eff
-                    new_soc_wh = soc_wh - energy_change_wh
-                    if new_soc_wh < min_soc_wh:
-                        continue
+            # ── Idle action (always valid) ──
+            if _has_idle:
+                if _pv_dc_coupled and _dc_pv_charge_max > 0.0:
+                    headroom_wh = max(0.0, max_soc_wh - soc_wh)
+                    new_soc_wh = soc_wh + (_dc_pv_charge_max if _dc_pv_charge_max <= headroom_wh else headroom_wh)
                 else:
-                    # Idle: no explicit AC charge/discharge.
-                    # For DC-coupled systems, DC PV passively charges the battery.
-                    if battery_config.pv_dc_coupled and pv_dc_w > 0:
-                        dc_eff = battery_config.pv_dc_efficiency
-                        headroom_wh = max(0.0, max_soc_wh - soc_wh)
-                        passive_wh = min(
-                            pv_dc_w * dc_eff * time_step_hours, headroom_wh
-                        )
-                        new_soc_wh = soc_wh + passive_wh
-                    else:
-                        new_soc_wh = soc_wh
-
-                # Find nearest SoC state for next step
+                    new_soc_wh = soc_wh
                 new_soc_idx = _find_nearest_soc_idx(new_soc_wh, soc_states)
-
-                # Skip sub-resolution AC actions: a non-zero action that doesn't
-                # cross a SoC state boundary appears "free" to the DP (no future
-                # value change) while still incurring real RTE losses, producing
-                # oscillating micro-charge/discharge artifacts.
-                # Idle (action_w == 0) is exempt — passive DC PV may still change
-                # the SoC bin, and even if it doesn't, the cost is real.
-                if action_w != 0 and new_soc_idx == s_idx:
-                    continue
-
-                # Calculate immediate cost
-                step_cost = calculate_step_cost(
-                    time_step_hours=time_step_hours,
-                    soc_wh=soc_wh,
-                    action_w=action_w,
-                    grid_price=grid_price,
-                    feed_in_price=feed_in_price,
-                    pv_production_w=pv_w,
-                    consumption_w=consumption_w,
-                    rte=battery_config.round_trip_efficiency,
+                step_cost = _step_cost_fast(
+                    time_step_hours=time_step_hours, soc_wh=soc_wh, action_w=0.0,
+                    grid_price=grid_price, feed_in_price=feed_in_price,
+                    pv_production_w=pv_w, consumption_w=consumption_w,
                     degradation_cost_per_kwh=degradation_cost_per_kwh,
-                    battery_config=battery_config,
                     pv_dc_production_w=pv_dc_w,
+                    sqrt_rte=sqrt_rte, pv_dc_coupled=_pv_dc_coupled,
+                    pv_dc_efficiency=_pv_dc_efficiency,
+                    max_grid_power_cap_w=_max_grid_cap_w, max_soc_wh=max_soc_wh,
+                    dc_to_ac_inverter_eff=_dc_to_ac_eff,
                 )
+                total_cost = step_cost + V_next[new_soc_idx]
+                if total_cost < best_cost:
+                    best_cost = total_cost
+                    best_action = 0.0
 
-                # Total cost = immediate + future
-                total_cost = step_cost + V[t + 1][new_soc_idx]
-
+            # ── Charge actions ──
+            for action_w in _valid_charge[s_idx]:
+                new_soc_wh = soc_wh + action_w * _charge_energy_factor
+                if new_soc_wh > max_soc_wh:
+                    continue
+                if _pv_dc_coupled and _dc_pv_charge_max > 0.0:
+                    headroom_wh = max(0.0, max_soc_wh - new_soc_wh)
+                    new_soc_wh += _dc_pv_charge_max if _dc_pv_charge_max <= headroom_wh else headroom_wh
+                new_soc_idx = _find_nearest_soc_idx(new_soc_wh, soc_states)
+                if new_soc_idx == s_idx:
+                    continue  # sub-resolution guard
+                step_cost = _step_cost_fast(
+                    time_step_hours=time_step_hours, soc_wh=soc_wh, action_w=action_w,
+                    grid_price=grid_price, feed_in_price=feed_in_price,
+                    pv_production_w=pv_w, consumption_w=consumption_w,
+                    degradation_cost_per_kwh=degradation_cost_per_kwh,
+                    pv_dc_production_w=pv_dc_w,
+                    sqrt_rte=sqrt_rte, pv_dc_coupled=_pv_dc_coupled,
+                    pv_dc_efficiency=_pv_dc_efficiency,
+                    max_grid_power_cap_w=_max_grid_cap_w, max_soc_wh=max_soc_wh,
+                    dc_to_ac_inverter_eff=_dc_to_ac_eff,
+                )
+                total_cost = step_cost + V_next[new_soc_idx]
                 if total_cost < best_cost:
                     best_cost = total_cost
                     best_action = action_w
 
-            # Boundary actions: exact power to reach min/max SoC in this step.
-            # new_soc_idx is known directly (0 or n_soc_states-1), avoiding the
-            # floating-point round-trip through the energy formula.
+            # ── Discharge actions ──
+            for action_w in _valid_discharge[s_idx]:
+                new_soc_wh = soc_wh - abs(action_w) * _discharge_energy_factor
+                if new_soc_wh < min_soc_wh:
+                    continue
+                new_soc_idx = _find_nearest_soc_idx(new_soc_wh, soc_states)
+                if new_soc_idx == s_idx:
+                    continue  # sub-resolution guard
+                step_cost = _step_cost_fast(
+                    time_step_hours=time_step_hours, soc_wh=soc_wh, action_w=action_w,
+                    grid_price=grid_price, feed_in_price=feed_in_price,
+                    pv_production_w=pv_w, consumption_w=consumption_w,
+                    degradation_cost_per_kwh=degradation_cost_per_kwh,
+                    pv_dc_production_w=pv_dc_w,
+                    sqrt_rte=sqrt_rte, pv_dc_coupled=_pv_dc_coupled,
+                    pv_dc_efficiency=_pv_dc_efficiency,
+                    max_grid_power_cap_w=_max_grid_cap_w, max_soc_wh=max_soc_wh,
+                    dc_to_ac_inverter_eff=_dc_to_ac_eff,
+                )
+                total_cost = step_cost + V_next[new_soc_idx]
+                if total_cost < best_cost:
+                    best_cost = total_cost
+                    best_action = action_w
+
+            # ── Boundary actions ──
             if soc_wh > min_soc_wh:
                 drain_w = (soc_wh - min_soc_wh) * discharge_eff / time_step_hours
-                if 0 < drain_w <= max_dis_w:
-                    step_cost = calculate_step_cost(
-                        time_step_hours=time_step_hours,
-                        soc_wh=soc_wh,
-                        action_w=-drain_w,
-                        grid_price=grid_price,
-                        feed_in_price=feed_in_price,
-                        pv_production_w=pv_w,
-                        consumption_w=consumption_w,
-                        rte=battery_config.round_trip_efficiency,
+                if 0.0 < drain_w <= max_dis_w:
+                    step_cost = _step_cost_fast(
+                        time_step_hours=time_step_hours, soc_wh=soc_wh, action_w=-drain_w,
+                        grid_price=grid_price, feed_in_price=feed_in_price,
+                        pv_production_w=pv_w, consumption_w=consumption_w,
                         degradation_cost_per_kwh=degradation_cost_per_kwh,
-                        battery_config=battery_config,
                         pv_dc_production_w=pv_dc_w,
+                        sqrt_rte=sqrt_rte, pv_dc_coupled=_pv_dc_coupled,
+                        pv_dc_efficiency=_pv_dc_efficiency,
+                        max_grid_power_cap_w=_max_grid_cap_w, max_soc_wh=max_soc_wh,
+                        dc_to_ac_inverter_eff=_dc_to_ac_eff,
                     )
-                    total_cost = step_cost + V[t + 1][0]
+                    total_cost = step_cost + V_next[0]
                     if total_cost < best_cost:
                         best_cost = total_cost
                         best_action = -drain_w
             if soc_wh < max_soc_wh:
                 fill_w = (max_soc_wh - soc_wh) / (time_step_hours * charge_eff)
-                if 0 < fill_w <= max_chg_w:
-                    step_cost = calculate_step_cost(
-                        time_step_hours=time_step_hours,
-                        soc_wh=soc_wh,
-                        action_w=fill_w,
-                        grid_price=grid_price,
-                        feed_in_price=feed_in_price,
-                        pv_production_w=pv_w,
-                        consumption_w=consumption_w,
-                        rte=battery_config.round_trip_efficiency,
+                if 0.0 < fill_w <= max_chg_w:
+                    step_cost = _step_cost_fast(
+                        time_step_hours=time_step_hours, soc_wh=soc_wh, action_w=fill_w,
+                        grid_price=grid_price, feed_in_price=feed_in_price,
+                        pv_production_w=pv_w, consumption_w=consumption_w,
                         degradation_cost_per_kwh=degradation_cost_per_kwh,
-                        battery_config=battery_config,
                         pv_dc_production_w=pv_dc_w,
+                        sqrt_rte=sqrt_rte, pv_dc_coupled=_pv_dc_coupled,
+                        pv_dc_efficiency=_pv_dc_efficiency,
+                        max_grid_power_cap_w=_max_grid_cap_w, max_soc_wh=max_soc_wh,
+                        dc_to_ac_inverter_eff=_dc_to_ac_eff,
                     )
-                    total_cost = step_cost + V[t + 1][n_soc_states - 1]
+                    total_cost = step_cost + V_next[n_soc_states - 1]
                     if total_cost < best_cost:
                         best_cost = total_cost
                         best_action = fill_w
@@ -751,89 +849,121 @@ def optimize_battery_schedule(
         time_step_hours = step_durations_hours[t]
         grid_price = price_forecast[t]
         feed_in_price = feed_in_forecast[t] if t < len(feed_in_forecast) else grid_price
-        pv_w = pv_forecast[t] * 1000 if t < len(pv_forecast) else 0
-        pv_dc_w = pv_dc_forecast[t] * 1000 if t < len(pv_dc_forecast) else 0.0
-        consumption_w = (
-            consumption_forecast[t] * 1000 if t < len(consumption_forecast) else 0
-        )
+        pv_w = pv_forecast[t] * 1000.0 if t < len(pv_forecast) else 0.0
+        pv_dc_w = pv_dc_forecast[t] * 1000.0 if t < len(pv_dc_forecast) else 0.0
+        consumption_w = consumption_forecast[t] * 1000.0 if t < len(consumption_forecast) else 0.0
+
+        _charge_energy_factor = charge_eff * time_step_hours
+        _discharge_energy_factor = time_step_hours / discharge_eff
+        _dc_pv_charge_max = pv_dc_w * _pv_dc_efficiency * time_step_hours if _pv_dc_coupled and pv_dc_w > 0.0 else 0.0
 
         soc_idx = _find_nearest_soc_idx(current_soc, soc_states)
-        max_chg_w = battery_config.max_charge_at_soc(current_soc / 1000) * 1000
-        max_dis_w = battery_config.max_discharge_at_soc(current_soc / 1000) * 1000
+        max_chg_w = battery_config.max_charge_at_soc(current_soc / 1000.0) * 1000.0
+        max_dis_w = battery_config.max_discharge_at_soc(current_soc / 1000.0) * 1000.0
+
+        _step_charge = [a for a in charge_actions if a <= max_chg_w]
+        _step_discharge = [a for a in discharge_actions if -a <= max_dis_w]
 
         best_cost = INF
         best_action = 0.0
         best_new_soc = current_soc
 
-        for action_w in actions:
-            if action_w > 0:
-                if action_w > max_chg_w:
-                    continue
-                new_soc_wh = current_soc + action_w * time_step_hours * charge_eff
-                if new_soc_wh > max_soc_wh:
-                    continue
-                if battery_config.pv_dc_coupled and pv_dc_w > 0:
-                    dc_eff = battery_config.pv_dc_efficiency
-                    headroom_wh = max(0.0, float(max_soc_wh) - new_soc_wh)
-                    new_soc_wh += min(pv_dc_w * dc_eff * time_step_hours, headroom_wh)
-            elif action_w < 0:
-                if -action_w > max_dis_w:
-                    continue
-                new_soc_wh = (
-                    current_soc - abs(action_w) * time_step_hours / discharge_eff
-                )
-                if new_soc_wh < min_soc_wh:
-                    continue
+        V_next = V[t + 1]
+
+        # ── Idle action ──
+        if _has_idle:
+            if _pv_dc_coupled and _dc_pv_charge_max > 0.0:
+                headroom_wh = max(0.0, max_soc_wh - current_soc)
+                new_soc_wh = current_soc + (_dc_pv_charge_max if _dc_pv_charge_max <= headroom_wh else headroom_wh)
             else:
-                if battery_config.pv_dc_coupled and pv_dc_w > 0:
-                    dc_eff = battery_config.pv_dc_efficiency
-                    headroom_wh = max(0.0, float(max_soc_wh) - current_soc)
-                    passive_wh = min(pv_dc_w * dc_eff * time_step_hours, headroom_wh)
-                    new_soc_wh = current_soc + passive_wh
-                else:
-                    new_soc_wh = current_soc
-
+                new_soc_wh = current_soc
             new_soc_idx = _find_nearest_soc_idx(new_soc_wh, soc_states)
-            if action_w != 0 and new_soc_idx == soc_idx:
-                continue
-
-            step_cost = calculate_step_cost(
-                time_step_hours=time_step_hours,
-                soc_wh=current_soc,
-                action_w=action_w,
-                grid_price=grid_price,
-                feed_in_price=feed_in_price,
-                pv_production_w=pv_w,
-                consumption_w=consumption_w,
-                rte=battery_config.round_trip_efficiency,
+            step_cost = _step_cost_fast(
+                time_step_hours=time_step_hours, soc_wh=current_soc, action_w=0.0,
+                grid_price=grid_price, feed_in_price=feed_in_price,
+                pv_production_w=pv_w, consumption_w=consumption_w,
                 degradation_cost_per_kwh=degradation_cost_per_kwh,
-                battery_config=battery_config,
                 pv_dc_production_w=pv_dc_w,
+                sqrt_rte=sqrt_rte, pv_dc_coupled=_pv_dc_coupled,
+                pv_dc_efficiency=_pv_dc_efficiency,
+                max_grid_power_cap_w=_max_grid_cap_w, max_soc_wh=max_soc_wh,
+                dc_to_ac_inverter_eff=_dc_to_ac_eff,
             )
-            total_cost = step_cost + V[t + 1][new_soc_idx]
+            total_cost = step_cost + V_next[new_soc_idx]
+            if total_cost < best_cost:
+                best_cost = total_cost
+                best_action = 0.0
+                best_new_soc = new_soc_wh
+
+        # ── Charge actions ──
+        for action_w in _step_charge:
+            new_soc_wh = current_soc + action_w * _charge_energy_factor
+            if new_soc_wh > max_soc_wh:
+                continue
+            if _pv_dc_coupled and _dc_pv_charge_max > 0.0:
+                headroom_wh = max(0.0, max_soc_wh - new_soc_wh)
+                new_soc_wh += _dc_pv_charge_max if _dc_pv_charge_max <= headroom_wh else headroom_wh
+            new_soc_idx = _find_nearest_soc_idx(new_soc_wh, soc_states)
+            if new_soc_idx == soc_idx:
+                continue
+            step_cost = _step_cost_fast(
+                time_step_hours=time_step_hours, soc_wh=current_soc, action_w=action_w,
+                grid_price=grid_price, feed_in_price=feed_in_price,
+                pv_production_w=pv_w, consumption_w=consumption_w,
+                degradation_cost_per_kwh=degradation_cost_per_kwh,
+                pv_dc_production_w=pv_dc_w,
+                sqrt_rte=sqrt_rte, pv_dc_coupled=_pv_dc_coupled,
+                pv_dc_efficiency=_pv_dc_efficiency,
+                max_grid_power_cap_w=_max_grid_cap_w, max_soc_wh=max_soc_wh,
+                dc_to_ac_inverter_eff=_dc_to_ac_eff,
+            )
+            total_cost = step_cost + V_next[new_soc_idx]
             if total_cost < best_cost:
                 best_cost = total_cost
                 best_action = action_w
                 best_new_soc = new_soc_wh
 
-        # Boundary actions: exact power to drain to min or fill to max SoC
+        # ── Discharge actions ──
+        for action_w in _step_discharge:
+            new_soc_wh = current_soc - abs(action_w) * _discharge_energy_factor
+            if new_soc_wh < min_soc_wh:
+                continue
+            new_soc_idx = _find_nearest_soc_idx(new_soc_wh, soc_states)
+            if new_soc_idx == soc_idx:
+                continue
+            step_cost = _step_cost_fast(
+                time_step_hours=time_step_hours, soc_wh=current_soc, action_w=action_w,
+                grid_price=grid_price, feed_in_price=feed_in_price,
+                pv_production_w=pv_w, consumption_w=consumption_w,
+                degradation_cost_per_kwh=degradation_cost_per_kwh,
+                pv_dc_production_w=pv_dc_w,
+                sqrt_rte=sqrt_rte, pv_dc_coupled=_pv_dc_coupled,
+                pv_dc_efficiency=_pv_dc_efficiency,
+                max_grid_power_cap_w=_max_grid_cap_w, max_soc_wh=max_soc_wh,
+                dc_to_ac_inverter_eff=_dc_to_ac_eff,
+            )
+            total_cost = step_cost + V_next[new_soc_idx]
+            if total_cost < best_cost:
+                best_cost = total_cost
+                best_action = action_w
+                best_new_soc = new_soc_wh
+
+        # ── Boundary actions ──
         if current_soc > min_soc_wh:
             drain_w = (current_soc - min_soc_wh) * discharge_eff / time_step_hours
-            if 0 < drain_w <= max_dis_w:
-                step_cost = calculate_step_cost(
-                    time_step_hours=time_step_hours,
-                    soc_wh=current_soc,
-                    action_w=-drain_w,
-                    grid_price=grid_price,
-                    feed_in_price=feed_in_price,
-                    pv_production_w=pv_w,
-                    consumption_w=consumption_w,
-                    rte=battery_config.round_trip_efficiency,
+            if 0.0 < drain_w <= max_dis_w:
+                step_cost = _step_cost_fast(
+                    time_step_hours=time_step_hours, soc_wh=current_soc, action_w=-drain_w,
+                    grid_price=grid_price, feed_in_price=feed_in_price,
+                    pv_production_w=pv_w, consumption_w=consumption_w,
                     degradation_cost_per_kwh=degradation_cost_per_kwh,
-                    battery_config=battery_config,
                     pv_dc_production_w=pv_dc_w,
+                    sqrt_rte=sqrt_rte, pv_dc_coupled=_pv_dc_coupled,
+                    pv_dc_efficiency=_pv_dc_efficiency,
+                    max_grid_power_cap_w=_max_grid_cap_w, max_soc_wh=max_soc_wh,
+                    dc_to_ac_inverter_eff=_dc_to_ac_eff,
                 )
-                total_cost = step_cost + V[t + 1][0]
+                total_cost = step_cost + V_next[0]
                 if total_cost < best_cost:
                     best_cost = total_cost
                     best_action = -drain_w
@@ -841,30 +971,28 @@ def optimize_battery_schedule(
 
         if current_soc < max_soc_wh:
             fill_w = (max_soc_wh - current_soc) / (time_step_hours * charge_eff)
-            if 0 < fill_w <= max_chg_w:
-                step_cost = calculate_step_cost(
-                    time_step_hours=time_step_hours,
-                    soc_wh=current_soc,
-                    action_w=fill_w,
-                    grid_price=grid_price,
-                    feed_in_price=feed_in_price,
-                    pv_production_w=pv_w,
-                    consumption_w=consumption_w,
-                    rte=battery_config.round_trip_efficiency,
+            if 0.0 < fill_w <= max_chg_w:
+                step_cost = _step_cost_fast(
+                    time_step_hours=time_step_hours, soc_wh=current_soc, action_w=fill_w,
+                    grid_price=grid_price, feed_in_price=feed_in_price,
+                    pv_production_w=pv_w, consumption_w=consumption_w,
                     degradation_cost_per_kwh=degradation_cost_per_kwh,
-                    battery_config=battery_config,
                     pv_dc_production_w=pv_dc_w,
+                    sqrt_rte=sqrt_rte, pv_dc_coupled=_pv_dc_coupled,
+                    pv_dc_efficiency=_pv_dc_efficiency,
+                    max_grid_power_cap_w=_max_grid_cap_w, max_soc_wh=max_soc_wh,
+                    dc_to_ac_inverter_eff=_dc_to_ac_eff,
                 )
-                total_cost = step_cost + V[t + 1][n_soc_states - 1]
+                total_cost = step_cost + V_next[n_soc_states - 1]
                 if total_cost < best_cost:
                     best_cost = total_cost
                     best_action = fill_w
                     best_new_soc = float(max_soc_wh)
 
-        power_schedule_kw.append(best_action / 1000)
-        if best_action > 0:
+        power_schedule_kw.append(best_action / 1000.0)
+        if best_action > 0.0:
             mode_schedule.append(ACTION_CHARGING)
-        elif best_action < 0:
+        elif best_action < 0.0:
             mode_schedule.append(ACTION_DISCHARGING)
         else:
             mode_schedule.append(ACTION_IDLE)
